@@ -505,8 +505,15 @@ public partial class MainWindow : Window
 
             if (_controller.State == ConnectionState.Connected)
             {
-                await _controller.StopAsync();
-                await _controller.StartAsync(_settings);
+                try
+                {
+                    await _controller.StopAsync();
+                    await _controller.StartAsync(_settings);
+                }
+                catch (Exception ex)
+                {
+                    System.Windows.MessageBox.Show(ex.Message, "ByeDPI Ultra Connection Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
         }
     }
@@ -526,8 +533,15 @@ public partial class MainWindow : Window
 
             if (_controller.State == ConnectionState.Connected && TunService.IsAdministrator())
             {
-                await _controller.StopAsync();
-                await _controller.StartAsync(_settings);
+                try
+                {
+                    await _controller.StopAsync();
+                    await _controller.StartAsync(_settings);
+                }
+                catch (Exception ex)
+                {
+                    System.Windows.MessageBox.Show(ex.Message, "ByeDPI Ultra Connection Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
         }
     }
@@ -709,10 +723,21 @@ public partial class MainWindow : Window
         RefreshHomeStrategyPreview();
         MainTabs.SelectedIndex = 0;
 
-        if (_controller.State == ConnectionState.Connected)
-            await _controller.StopAsync();
+        try
+        {
+            if (_controller.State == ConnectionState.Connected)
+                await _controller.StopAsync();
 
-        await _controller.StartAsync(_settings);
+            await _controller.StartAsync(_settings);
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                ex.Message,
+                "ByeDPI Ultra Connection Error",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
     }
 
     private void AppendLog(string message)

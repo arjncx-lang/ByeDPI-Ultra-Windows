@@ -30,17 +30,35 @@ public sealed class TrafficMonitorProxy : IDisposable
         _tracker = tracker;
     }
 
-    public void Start(string listenIp, int listenPort)
+    public int Start(string listenIp, int preferredPort)
     {
         lock (_lock)
         {
             StopInternal();
             _cts = new CancellationTokenSource();
-            _listener = new TcpListener(IPAddress.Parse(listenIp), listenPort);
-            _listener.Start(256);
+            var addr = IPAddress.Parse(listenIp);
 
-            LogReceived?.Invoke($"[inspector] Live Traffic Inspector listening on {listenIp}:{listenPort} -> ciadpi :{MainCiadpiPort}");
-            _ = AcceptLoopAsync(_listener, _cts.Token);
+            Exception? lastEx = null;
+            for (int offset = 0; offset < 50; offset++)
+            {
+                int port = preferredPort + offset;
+                if (port > 65535) break;
+                try
+                {
+                    var listener = new TcpListener(addr, port);
+                    listener.Start(256);
+                    _listener = listener;
+                    LogReceived?.Invoke($"[inspector] Live Traffic Inspector listening on {listenIp}:{port} -> ciadpi :{MainCiadpiPort}");
+                    _ = AcceptLoopAsync(_listener, _cts.Token);
+                    return port;
+                }
+                catch (SocketException ex)
+                {
+                    lastEx = ex;
+                }
+            }
+
+            throw lastEx ?? new InvalidOperationException($"Unable to bind TrafficMonitorProxy near port {preferredPort}.");
         }
     }
 

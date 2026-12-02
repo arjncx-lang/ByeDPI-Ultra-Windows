@@ -144,7 +144,8 @@ public sealed class VpnController : IDisposable
             _inspector.PhysicalBindIp = settings.RoutingMode == RoutingMode.TunVpn ? _physicalIp : null;
             _inspector.MainStrategyLabel = BuildShortStrategyLabel(settings.SelectedPresetName, settings.ActiveArgs);
             _inspector.BoostStrategyLabel = "Boost: Aggressive Multi-Chain";
-            _inspector.Start(settings.ListenIp, listenPort);
+            listenPort = _inspector.Start(settings.ListenIp, listenPort);
+            ActiveListenPort = listenPort;
 
             SiteTracker.KernelMonitorEnabled = false;
             SiteTracker.KernelRuleResolver = null;
