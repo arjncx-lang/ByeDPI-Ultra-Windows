@@ -1,0 +1,12 @@
+# .NET / Visual Studio build outputs
+ByeDPIWindows/bin/
+ByeDPIWindows/obj/
+*.user
+*.suo
+*.cache
+.vs/
+
+# Temporary test & runtime files
+selftest_report.txt
+.downloads/
+*.log
