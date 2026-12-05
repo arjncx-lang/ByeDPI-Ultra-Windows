@@ -8,49 +8,69 @@ namespace ByeDPIWindows.Services;
 
 public sealed class SiteTrackerService : IDisposable
 {
+    private const int MaxTrackedSites = 1200;
+    private const int PrunedSiteTarget = 800;
+    private const int MaxIpMappings = 50_000;
+
     private sealed class MutableSiteState
     {
-        public string Host { get; set; } = string.Empty;
-        public string Category { get; set; } = "Web";
-        public string Protocol { get; set; } = "TLS";
-        public string RemoteEndpoint { get; set; } = string.Empty;
-        public string ProcessName { get; set; } = string.Empty;
-        public string AppliedTrick { get; set; } = string.Empty;
-        public string Status { get; set; } = "Active";
+        public string Host = string.Empty;
+        public string Category = "Web";
+        public string Protocol = "TLS";
+        public string RemoteEndpoint = string.Empty;
+        public string ProcessName = string.Empty;
+        public string AppliedTrick = string.Empty;
+        public string Status = "Active";
         public int ActiveConnections;
         public int TotalConnections;
         public long BytesSent;
         public long BytesReceived;
         public long LastLatencyMs;
-        public DateTime LastSeen { get; set; } = DateTime.Now;
-        public SiteBypassAction Action { get; set; } = SiteBypassAction.AutoBypass;
+        public long LastSeenTicks = DateTime.Now.Ticks;
+        public SiteBypassAction Action = SiteBypassAction.AutoBypass;
     }
+
+    private readonly record struct TcpRow(IPAddress LocalAddr, int LocalPort, IPAddress RemoteAddr, int RemotePort, int Pid, uint State);
 
     private readonly ConcurrentDictionary<string, MutableSiteState> _sites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _ipToHost = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<int, string> _pidToName = new();
+    private readonly object _tcpTableLock = new();
+    private List<TcpRow> _tcpTableCache = [];
+    private DateTime _tcpTableTime = DateTime.MinValue;
     private CancellationTokenSource? _bgCts;
+    private readonly object _bgLock = new();
 
     public bool KernelMonitorEnabled { get; set; }
     public Func<string, string>? KernelRuleResolver { get; set; }
 
     public void StartBackgroundDnsAndProcessSync()
     {
-        StopBackgroundSync();
-        _bgCts = new CancellationTokenSource();
-        var ct = _bgCts.Token;
+        CancellationToken ct;
+        lock (_bgLock)
+        {
+            StopBackgroundSyncInternal();
+            _bgCts = new CancellationTokenSource();
+            ct = _bgCts.Token;
+        }
 
         _ = Task.Run(async () =>
         {
+            var lastDns = DateTime.MinValue;
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
-                    await RefreshWindowsDnsCacheAsync(ct);
+                    if (DateTime.UtcNow - lastDns > TimeSpan.FromSeconds(4))
+                    {
+                        lastDns = DateTime.UtcNow;
+                        await RefreshWindowsDnsCacheAsync(ct);
+                    }
                     if (KernelMonitorEnabled)
                     {
                         SampleKernelConnections();
                     }
+                    Prune();
                 }
                 catch (OperationCanceledException)
                 {
@@ -60,15 +80,32 @@ public sealed class SiteTrackerService : IDisposable
                 {
                     // Keep monitor resilient
                 }
-                await Task.Delay(KernelMonitorEnabled ? 1200 : 2500, ct);
+
+                try
+                {
+                    await Task.Delay(KernelMonitorEnabled ? 1500 : 2000, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
             }
         }, ct);
     }
 
     public void StopBackgroundSync()
     {
-        _bgCts?.Cancel();
-        _bgCts?.Dispose();
+        lock (_bgLock)
+        {
+            StopBackgroundSyncInternal();
+        }
+    }
+
+    private void StopBackgroundSyncInternal()
+    {
+        if (_bgCts == null) return;
+        try { _bgCts.Cancel(); } catch { }
+        _bgCts.Dispose();
         _bgCts = null;
     }
 
@@ -109,26 +146,20 @@ public sealed class SiteTrackerService : IDisposable
             state.Action = action;
             state.Status = action == SiteBypassAction.DirectExclude ? "Direct" : "Active";
             if (connectLatencyMs > 0) state.LastLatencyMs = connectLatencyMs;
-            state.LastSeen = DateTime.Now;
+            state.LastSeenTicks = DateTime.Now.Ticks;
+            state.ActiveConnections++;
+            state.TotalConnections++;
         }
-        Interlocked.Increment(ref state.ActiveConnections);
-        Interlocked.Increment(ref state.TotalConnections);
         return key;
     }
 
-    public void UpgradeConnectionHost(string oldKey, string newHost, string protocol, string appliedTrick, SiteBypassAction action)
+    public void SetProcessName(string key, string processName)
     {
-        if (string.IsNullOrWhiteSpace(newHost) || oldKey.Equals(newHost, StringComparison.OrdinalIgnoreCase))
-            return;
-
-        if (_sites.TryGetValue(oldKey, out var oldState))
+        if (string.IsNullOrWhiteSpace(processName)) return;
+        if (_sites.TryGetValue(key, out var state))
         {
-            Interlocked.Decrement(ref oldState.ActiveConnections);
+            lock (state) state.ProcessName = processName;
         }
-
-        var remoteIp = oldKey.Split(':')[0];
-        LearnIpHostMapping(remoteIp, newHost);
-        BeginConnection(newHost, oldState?.RemoteEndpoint ?? string.Empty, protocol, appliedTrick, action, oldState?.LastLatencyMs ?? 0);
     }
 
     public void AddBytes(string key, long sent, long received)
@@ -137,7 +168,7 @@ public sealed class SiteTrackerService : IDisposable
         {
             if (sent > 0) Interlocked.Add(ref state.BytesSent, sent);
             if (received > 0) Interlocked.Add(ref state.BytesReceived, received);
-            state.LastSeen = DateTime.Now;
+            Interlocked.Exchange(ref state.LastSeenTicks, DateTime.Now.Ticks);
         }
     }
 
@@ -145,15 +176,16 @@ public sealed class SiteTrackerService : IDisposable
     {
         if (_sites.TryGetValue(key, out var state))
         {
-            var remaining = Interlocked.Decrement(ref state.ActiveConnections);
-            if (remaining < 0) Interlocked.Exchange(ref state.ActiveConnections, 0);
             lock (state)
             {
-                state.LastSeen = DateTime.Now;
-                if (hadError && state.ActiveConnections == 0)
-                    state.Status = "Reset/Err";
-                else if (state.ActiveConnections == 0)
-                    state.Status = state.Action == SiteBypassAction.DirectExclude ? "Direct" : "Bypassed ✓";
+                state.ActiveConnections = Math.Max(0, state.ActiveConnections - 1);
+                state.LastSeenTicks = DateTime.Now.Ticks;
+                if (state.ActiveConnections == 0)
+                {
+                    state.Status = hadError
+                        ? "Reset/Err"
+                        : state.Action == SiteBypassAction.DirectExclude ? "Direct" : "Bypassed ✓";
+                }
             }
         }
     }
@@ -191,12 +223,12 @@ public sealed class SiteTrackerService : IDisposable
                     ProcessName = s.ProcessName,
                     AppliedTrick = s.AppliedTrick,
                     Status = s.Status,
-                    ActiveConnections = Volatile.Read(ref s.ActiveConnections),
-                    TotalConnections = Volatile.Read(ref s.TotalConnections),
-                    BytesSent = Volatile.Read(ref s.BytesSent),
-                    BytesReceived = Volatile.Read(ref s.BytesReceived),
+                    ActiveConnections = s.ActiveConnections,
+                    TotalConnections = s.TotalConnections,
+                    BytesSent = Interlocked.Read(ref s.BytesSent),
+                    BytesReceived = Interlocked.Read(ref s.BytesReceived),
                     LastLatencyMs = s.LastLatencyMs,
-                    LastSeen = s.LastSeen,
+                    LastSeen = new DateTime(Interlocked.Read(ref s.LastSeenTicks)),
                     Action = s.Action
                 });
             }
@@ -210,98 +242,174 @@ public sealed class SiteTrackerService : IDisposable
 
     private static string NormalizeSiteKey(string host)
     {
-        var trimmed = host.Trim();
-        return string.IsNullOrEmpty(trimmed) ? "unknown" : trimmed;
+        var trimmed = (host ?? string.Empty).Trim().TrimEnd('.');
+        return string.IsNullOrEmpty(trimmed) ? "unknown" : trimmed.ToLowerInvariant();
     }
 
+    private void Prune()
+    {
+        if (_sites.Count > MaxTrackedSites)
+        {
+            var victims = _sites
+                .Where(kv => Volatile.Read(ref kv.Value.ActiveConnections) == 0)
+                .OrderBy(kv => Interlocked.Read(ref kv.Value.LastSeenTicks))
+                .Take(_sites.Count - PrunedSiteTarget)
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var key in victims) _sites.TryRemove(key, out _);
+        }
+
+        if (_ipToHost.Count > MaxIpMappings) _ipToHost.Clear();
+        if (_pidToName.Count > 2000) _pidToName.Clear();
+    }
+
+    /// <summary>
+    /// Parses "ipconfig /displaydns" without relying on English labels: each block starts with the queried
+    /// name followed by a dashed line, and every "label : value" line whose value is an IP maps to that name.
+    /// </summary>
     private async Task RefreshWindowsDnsCacheAsync(CancellationToken ct)
     {
         var psi = new ProcessStartInfo
         {
-            FileName = "ipconfig.exe",
+            FileName = System.IO.Path.Combine(Environment.SystemDirectory, "ipconfig.exe"),
             Arguments = "/displaydns",
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true
         };
+
         using var proc = Process.Start(psi);
         if (proc == null) return;
-        var output = await proc.StandardOutput.ReadToEndAsync(ct);
-        await proc.WaitForExitAsync(ct);
 
-        string? currentRecord = null;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        string output;
+        try
+        {
+            output = await proc.StandardOutput.ReadToEndAsync(timeout.Token);
+            await proc.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(); } catch { }
+            if (ct.IsCancellationRequested) throw;
+            return;
+        }
+
+        string? blockName = null;
+        string? previousLine = null;
         foreach (var rawLine in output.Split('\n'))
         {
             var line = rawLine.Trim();
-            if (line.StartsWith("Record Name", StringComparison.OrdinalIgnoreCase))
+            if (line.Length == 0) continue;
+
+            if (line.StartsWith("----", StringComparison.Ordinal))
             {
-                int colon = line.IndexOf(':');
-                if (colon > 0) currentRecord = line[(colon + 1)..].Trim();
+                blockName = previousLine;
+                previousLine = null;
+                continue;
             }
-            else if (currentRecord != null &&
-                     (line.StartsWith("A (Host) Record", StringComparison.OrdinalIgnoreCase) ||
-                      line.StartsWith("AAAA Record", StringComparison.OrdinalIgnoreCase)))
+
+            if (blockName != null)
             {
-                int colon = line.IndexOf(':');
+                int colon = line.LastIndexOf(" : ", StringComparison.Ordinal);
                 if (colon > 0)
                 {
-                    var ip = line[(colon + 1)..].Trim();
-                    if (IPAddress.TryParse(ip, out _))
+                    var value = line[(colon + 3)..].Trim();
+                    if (IPAddress.TryParse(value, out _) && !IPAddress.TryParse(blockName, out _))
                     {
-                        _ipToHost[ip] = currentRecord;
+                        _ipToHost[value] = blockName.ToLowerInvariant();
                     }
                 }
             }
+            previousLine = line;
         }
     }
 
     private void SampleKernelConnections()
     {
-        var activeKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var counts = new Dictionary<string, (int Count, string Endpoint, int Port, int Pid)>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var (remoteIp, remotePort, pid) in GetActiveTcpConnections())
+        foreach (var row in GetTcpTable(forceRefresh: true))
         {
-            if (IsLocalOrPrivate(remoteIp)) continue;
-            var host = ResolveHostFromIp(remoteIp) ?? remoteIp;
-            var procName = GetProcessName(pid);
-            var rule = KernelRuleResolver?.Invoke(host) ?? "Zapret Kernel Filter";
+            if (row.State is not (5 or 3)) continue; // ESTABLISHED, SYN_SENT
+            if (NetUtil.IsLocalOrPrivate(row.RemoteAddr)) continue;
+
+            var ip = row.RemoteAddr.ToString();
+            var key = NormalizeSiteKey(ResolveHostFromIp(ip) ?? ip);
+            counts[key] = counts.TryGetValue(key, out var c)
+                ? (c.Count + 1, c.Endpoint, c.Port, c.Pid)
+                : (1, $"{ip}:{row.RemotePort}", row.RemotePort, row.Pid);
+        }
+
+        foreach (var (key, info) in counts)
+        {
+            var rule = KernelRuleResolver?.Invoke(key) ?? "Zapret Kernel Filter";
             var action = rule.Contains("Excluded", StringComparison.OrdinalIgnoreCase)
                 ? SiteBypassAction.DirectExclude
                 : SiteBypassAction.AutoBypass;
 
-            var key = NormalizeSiteKey(host);
-            activeKeys.Add(key);
-
             var state = _sites.GetOrAdd(key, k => new MutableSiteState
             {
                 Host = k,
-                Category = SiteClassifier.Classify(k),
-                TotalConnections = 1
+                Category = SiteClassifier.Classify(k)
             });
 
             lock (state)
             {
-                state.Protocol = remotePort == 80 ? "HTTP" : "TLS";
-                state.RemoteEndpoint = $"{remoteIp}:{remotePort}";
-                state.ProcessName = procName;
+                if (info.Count > state.ActiveConnections)
+                    state.TotalConnections += info.Count - state.ActiveConnections;
+                state.Protocol = info.Port == 80 ? "HTTP" : info.Port == 443 ? "TLS" : "TCP";
+                state.RemoteEndpoint = info.Endpoint;
+                state.ProcessName = GetProcessName(info.Pid);
                 state.AppliedTrick = rule;
                 state.Action = action;
                 state.Status = action == SiteBypassAction.DirectExclude ? "Direct" : "Active";
-                state.LastSeen = DateTime.Now;
-                Volatile.Write(ref state.ActiveConnections, 1);
+                state.LastSeenTicks = DateTime.Now.Ticks;
+                state.ActiveConnections = info.Count;
             }
         }
 
         foreach (var kv in _sites)
         {
-            if (!activeKeys.Contains(kv.Key))
+            if (counts.ContainsKey(kv.Key)) continue;
+            lock (kv.Value)
             {
-                Volatile.Write(ref kv.Value.ActiveConnections, 0);
-                lock (kv.Value)
+                if (kv.Value.ActiveConnections == 0) continue;
+                kv.Value.ActiveConnections = 0;
+                kv.Value.Status = kv.Value.Action == SiteBypassAction.DirectExclude ? "Direct" : "Bypassed ✓";
+            }
+        }
+    }
+
+    /// <summary>Finds which local application owns the client side of a loopback proxy connection.</summary>
+    public string? LookupClientProcessName(int clientPort, int proxyPort)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            foreach (var row in GetTcpTable(forceRefresh: attempt > 0))
+            {
+                if (row.LocalPort == clientPort && row.RemotePort == proxyPort)
                 {
-                    kv.Value.Status = kv.Value.Action == SiteBypassAction.DirectExclude ? "Direct" : "Bypassed ✓";
+                    if (row.Pid == Environment.ProcessId) continue;
+                    return GetProcessName(row.Pid);
                 }
             }
+        }
+        return null;
+    }
+
+    private List<TcpRow> GetTcpTable(bool forceRefresh)
+    {
+        lock (_tcpTableLock)
+        {
+            var age = DateTime.UtcNow - _tcpTableTime;
+            if (age < TimeSpan.FromMilliseconds(forceRefresh ? 100 : 750))
+                return _tcpTableCache;
+
+            _tcpTableCache = ReadTcpTable();
+            _tcpTableTime = DateTime.UtcNow;
+            return _tcpTableCache;
         }
     }
 
@@ -320,20 +428,6 @@ public sealed class SiteTrackerService : IDisposable
         {
             return $"PID:{pid}";
         }
-    }
-
-    private static bool IsLocalOrPrivate(string ipStr)
-    {
-        if (!IPAddress.TryParse(ipStr, out var ip)) return true;
-        if (IPAddress.IsLoopback(ip)) return true;
-        var b = ip.GetAddressBytes();
-        if (b.Length == 4)
-        {
-            if (b[0] == 0 || b[0] == 10 || b[0] == 127) return true;
-            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
-            if (b[0] == 192 && b[1] == 168) return true;
-        }
-        return false;
     }
 
     #region iphlpapi.dll TCP Table P/Invoke
@@ -361,39 +455,47 @@ public sealed class SiteTrackerService : IDisposable
         int tblClass,
         uint reserved);
 
-    private static List<(string RemoteIp, int RemotePort, int Pid)> GetActiveTcpConnections()
+    private static int NetworkPort(uint raw) => (int)(((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF));
+
+    private static List<TcpRow> ReadTcpTable()
     {
-        var results = new List<(string, int, int)>();
+        var results = new List<TcpRow>();
         int buffSize = 0;
         GetExtendedTcpTable(IntPtr.Zero, ref buffSize, false, AfInet, TcpTableOwnerPidAll, 0);
-        if (buffSize <= 0) return results;
 
-        IntPtr buff = Marshal.AllocHGlobal(buffSize);
-        try
+        for (int attempt = 0; attempt < 3 && buffSize > 0; attempt++)
         {
-            if (GetExtendedTcpTable(buff, ref buffSize, false, AfInet, TcpTableOwnerPidAll, 0) != 0)
-                return results;
-
-            int numEntries = Marshal.ReadInt32(buff);
-            IntPtr rowPtr = buff + 4;
-            int rowSize = Marshal.SizeOf<MibTcpRowOwnerPid>();
-
-            for (int i = 0; i < numEntries; i++)
+            // Table can grow between the size query and the read; over-allocate a little
+            buffSize += 4096;
+            IntPtr buff = Marshal.AllocHGlobal(buffSize);
+            try
             {
-                var row = Marshal.PtrToStructure<MibTcpRowOwnerPid>(rowPtr);
-                // 5 = ESTABLISHED, 3 = SYN_SENT
-                if (row.state is 5 or 3 && row.remoteAddr != 0)
+                uint rc = GetExtendedTcpTable(buff, ref buffSize, false, AfInet, TcpTableOwnerPidAll, 0);
+                if (rc == 122) continue; // ERROR_INSUFFICIENT_BUFFER
+                if (rc != 0) return results;
+
+                int numEntries = Marshal.ReadInt32(buff);
+                IntPtr rowPtr = buff + 4;
+                int rowSize = Marshal.SizeOf<MibTcpRowOwnerPid>();
+
+                for (int i = 0; i < numEntries; i++)
                 {
-                    var ip = new IPAddress(row.remoteAddr).ToString();
-                    int port = ((int)(row.remotePort & 0xFF) << 8) | (int)((row.remotePort >> 8) & 0xFF);
-                    results.Add((ip, port, (int)row.owningPid));
+                    var row = Marshal.PtrToStructure<MibTcpRowOwnerPid>(rowPtr);
+                    results.Add(new TcpRow(
+                        new IPAddress(row.localAddr),
+                        NetworkPort(row.localPort),
+                        new IPAddress(row.remoteAddr),
+                        NetworkPort(row.remotePort),
+                        (int)row.owningPid,
+                        row.state));
+                    rowPtr += rowSize;
                 }
-                rowPtr += rowSize;
+                return results;
             }
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buff);
+            finally
+            {
+                Marshal.FreeHGlobal(buff);
+            }
         }
         return results;
     }

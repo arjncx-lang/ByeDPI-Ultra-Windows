@@ -4,18 +4,30 @@ namespace ByeDPIWindows.Services;
 
 public static class TlsSniParser
 {
+    private static readonly string[] HttpMethods =
+        ["GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ", "TRACE ", "CONNECT "];
+
     public static string? TryExtractHost(ReadOnlySpan<byte> data)
     {
         if (data.Length < 5) return null;
 
-        // TLS Handshake record (0x16)
         if (data[0] == 0x16 && data[1] == 0x03)
         {
             return TryExtractTlsSni(data);
         }
 
-        // Plaintext HTTP request
         return TryExtractHttpHost(data);
+    }
+
+    public static bool LooksLikeHttpRequest(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 4) return false;
+        var prefix = Encoding.ASCII.GetString(data[..Math.Min(data.Length, 8)]);
+        foreach (var m in HttpMethods)
+        {
+            if (prefix.StartsWith(m, StringComparison.Ordinal)) return true;
+        }
+        return false;
     }
 
     private static string? TryExtractTlsSni(ReadOnlySpan<byte> data)
@@ -69,7 +81,7 @@ public static class TlsSniParser
                         if (sniPos + nameLen > sniEnd) break;
                         if (nameType == 0x00 && nameLen > 0)
                         {
-                            return Encoding.ASCII.GetString(data.Slice(sniPos, nameLen));
+                            return Sanitize(Encoding.ASCII.GetString(data.Slice(sniPos, nameLen)));
                         }
                         sniPos += nameLen;
                     }
@@ -86,21 +98,18 @@ public static class TlsSniParser
 
     private static string? TryExtractHttpHost(ReadOnlySpan<byte> data)
     {
+        if (!LooksLikeHttpRequest(data)) return null;
         try
         {
-            int len = Math.Min(data.Length, 2048);
-            var text = Encoding.ASCII.GetString(data[..len]);
+            var text = Encoding.ASCII.GetString(data[..Math.Min(data.Length, 4096)]);
             var lines = text.Split('\n');
-            foreach (var rawLine in lines)
+            for (int i = 1; i < lines.Length; i++)
             {
-                var line = rawLine.TrimEnd('\r');
+                var line = lines[i].TrimEnd('\r');
                 if (line.Length == 0) break;
                 if (line.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
                 {
-                    var host = line[5..].Trim();
-                    int colon = host.IndexOf(':');
-                    if (colon > 0) host = host[..colon];
-                    return host;
+                    return Sanitize(StripPort(line[5..].Trim()));
                 }
             }
         }
@@ -109,5 +118,29 @@ public static class TlsSniParser
             // Ignore non-HTTP data
         }
         return null;
+    }
+
+    /// <summary>Strips ":port" from "host:port" or "[v6]:port"; leaves bare IPv6 literals untouched.</summary>
+    public static string StripPort(string hostPort)
+    {
+        if (hostPort.StartsWith('['))
+        {
+            int close = hostPort.IndexOf(']');
+            return close > 0 ? hostPort[1..close] : hostPort.Trim('[', ']');
+        }
+        int colon = hostPort.LastIndexOf(':');
+        if (colon > 0 && hostPort.IndexOf(':') == colon) return hostPort[..colon];
+        return hostPort;
+    }
+
+    private static string? Sanitize(string host)
+    {
+        host = host.Trim().TrimEnd('.');
+        if (host.Length == 0 || host.Length > 253) return null;
+        foreach (char c in host)
+        {
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '-' or '.' or '_' or ':')) return null;
+        }
+        return host.ToLowerInvariant();
     }
 }

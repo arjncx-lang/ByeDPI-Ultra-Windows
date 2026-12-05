@@ -9,6 +9,14 @@
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>ByeDPIWindows</AssemblyName>
     <RootNamespace>ByeDPIWindows</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>2.0.0</Version>
+    <Product>ByeDPI Ultra</Product>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <!-- WPF host: DPI awareness belongs in app.manifest; the WinForms-only analyzer does not apply. -->
+    <NoWarn>$(NoWarn);WFAC010</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

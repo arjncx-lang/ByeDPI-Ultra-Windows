@@ -106,7 +106,7 @@
                                                HorizontalAlignment="Center" FontFamily="Consolas"/>
                                     <TextBlock x:Name="GlobalTrafficText" Text="↑ 0 B  ·  ↓ 0 B" FontSize="11.5"
                                                Foreground="{StaticResource AccentBlue}" HorizontalAlignment="Center" Margin="0,6,0,0"/>
-                                    <TextBlock x:Name="EndpointText" Text="SOCKS5: 127.0.0.1:1080" FontSize="11"
+                                    <TextBlock x:Name="EndpointText" Text="Proxy: 127.0.0.1:1080" FontSize="11"
                                                Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Center" Margin="0,3,0,0"/>
                                 </StackPanel>
                             </Border>
@@ -119,7 +119,7 @@
                                     <RadioButton x:Name="ModeSystemProxyRadio" GroupName="RoutingMode" Margin="0,0,0,8" Checked="RoutingMode_Changed">
                                         <StackPanel Margin="4,0,0,0">
                                             <TextBlock Text="Smart Proxy (Recommended)" FontWeight="SemiBold" FontSize="12.5"/>
-                                            <TextBlock Text="No Admin. Browsers &amp; apps + full live site control." FontSize="11" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                                            <TextBlock Text="No Admin. Sets the Windows proxy (browsers &amp; most apps) + live site control." FontSize="11" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
                                         </StackPanel>
                                     </RadioButton>
 
@@ -507,11 +507,11 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                                <TextBlock Text="SOCKS5 Listen IP" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,3"/>
+                                <TextBlock Text="Proxy Listen IP (SOCKS5/4 + HTTP)" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,3"/>
                                 <TextBox x:Name="ListenIpBox" FontFamily="Consolas"/>
                             </StackPanel>
                             <StackPanel Grid.Column="1" Margin="0,0,10,0">
-                                <TextBlock Text="SOCKS5 Listen Port" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,3"/>
+                                <TextBlock Text="Proxy Listen Port" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,3"/>
                                 <TextBox x:Name="ListenPortBox" FontFamily="Consolas"/>
                             </StackPanel>
                             <StackPanel Grid.Column="2" Margin="0,0,10,0">
@@ -520,6 +520,8 @@
                                     <ComboBoxItem Content="1.1.1.1"/>
                                     <ComboBoxItem Content="8.8.8.8"/>
                                     <ComboBoxItem Content="9.9.9.9"/>
+                                    <ComboBoxItem Content="208.67.222.222"/>
+                                    <ComboBoxItem Content="94.140.14.14"/>
                                 </ComboBox>
                             </StackPanel>
                             <StackPanel Grid.Column="3" VerticalAlignment="Center">

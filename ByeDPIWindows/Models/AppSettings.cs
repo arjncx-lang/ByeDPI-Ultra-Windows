@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using ByeDPIWindows.Services;
 
 namespace ByeDPIWindows.Models;
@@ -48,50 +49,110 @@ public class AppSettings
         "https://cloudflare-ech.com"
     ];
 
-    private static string SettingsDir =>
+
+    public static string DataDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ByeDPIWindows");
 
-    private static string SettingsPath => Path.Combine(SettingsDir, "settings.json");
+    private static string SettingsPath => Path.Combine(DataDir, "settings.json");
+
+    private static readonly object SaveLock = new();
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
 
     public static AppSettings Load()
     {
         AppSettings? loaded = null;
-        try
+        foreach (var path in new[] { SettingsPath, SettingsPath + ".bak" })
         {
-            if (File.Exists(SettingsPath))
+            try
             {
-                var json = File.ReadAllText(SettingsPath);
-                loaded = JsonSerializer.Deserialize<AppSettings>(json);
+                if (!File.Exists(path)) continue;
+                loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path), JsonOptions);
+                if (loaded != null) break;
             }
-        }
-        catch
-        {
-            // Fall back to defaults
+            catch
+            {
+                // Corrupt file: try the backup, then fall back to defaults
+            }
         }
 
         var settings = loaded ?? new AppSettings();
-        var defaults = StrategyLibrary.GetByeDpiStrategies(settings.FakeSni);
-
-        if (string.IsNullOrWhiteSpace(settings.ActiveArgs))
-            settings.ActiveArgs = defaults[0].Arguments;
-
-        if (string.IsNullOrWhiteSpace(settings.BoostArgs))
-            settings.BoostArgs = defaults.FirstOrDefault(p => p.Name.Contains("Aggressive"))?.Arguments ?? defaults[0].Arguments;
-
+        settings.Normalize();
         return settings;
     }
 
+    /// <summary>Repairs values that may be missing or invalid in hand-edited or older settings files.</summary>
+    public void Normalize()
+    {
+        ExcludedDomains = CleanList(ExcludedDomains);
+        BoostedDomains = CleanList(BoostedDomains);
+        TestDomains = CleanList(TestDomains);
+
+        if (string.IsNullOrWhiteSpace(ListenIp) || !System.Net.IPAddress.TryParse(ListenIp.Trim(), out _))
+            ListenIp = "127.0.0.1";
+        ListenIp = ListenIp.Trim();
+        if (ListenPort is < 1024 or > 65535) ListenPort = 1080;
+        if (!Enum.IsDefined(RoutingMode)) RoutingMode = RoutingMode.SystemProxy;
+
+        FakeSni = string.IsNullOrWhiteSpace(FakeSni) ? "www.google.com" : FakeSni.Trim();
+        SelectedPresetName ??= string.Empty;
+        CustomDnsServer = string.IsNullOrWhiteSpace(CustomDnsServer) || !System.Net.IPAddress.TryParse(CustomDnsServer.Trim(), out _)
+            ? "1.1.1.1"
+            : CustomDnsServer.Trim();
+        if (string.IsNullOrWhiteSpace(SelectedZapretPreset)) SelectedZapretPreset = "general.bat";
+
+        var defaults = StrategyLibrary.GetByeDpiStrategies(FakeSni);
+        if (string.IsNullOrWhiteSpace(ActiveArgs))
+            ActiveArgs = defaults[0].Arguments;
+
+        if (string.IsNullOrWhiteSpace(BoostArgs))
+            BoostArgs = defaults.FirstOrDefault(p => p.Name.Contains("Aggressive"))?.Arguments ?? defaults[0].Arguments;
+    }
+
+    private static List<string> CleanList(List<string>? list) =>
+        (list ?? [])
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
     public void Save()
     {
-        try
+        lock (SaveLock)
         {
-            Directory.CreateDirectory(SettingsDir);
-            var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(SettingsPath, json);
+            try
+            {
+                Directory.CreateDirectory(DataDir);
+                WriteAllTextAtomic(SettingsPath, JsonSerializer.Serialize(this, JsonOptions));
+            }
+            catch
+            {
+                // Ignore write errors (read-only profile, AV lock); settings stay in memory
+            }
         }
-        catch
+    }
+
+    /// <summary>Writes via a temp file and atomic replace so a crash or power loss never leaves a truncated file.</summary>
+    public static void WriteAllTextAtomic(string path, string contents)
+    {
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, contents);
+        if (File.Exists(path))
         {
-            // Ignore write errors
+            try
+            {
+                File.Replace(tmp, path, path + ".bak", ignoreMetadataErrors: true);
+                return;
+            }
+            catch (IOException)
+            {
+                // Fall through to a plain move (e.g. file systems without replace support)
+            }
         }
+        File.Move(tmp, path, overwrite: true);
     }
 }

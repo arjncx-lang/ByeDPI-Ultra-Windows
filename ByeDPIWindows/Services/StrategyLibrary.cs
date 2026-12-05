@@ -220,17 +220,23 @@ public static class StrategyLibrary
 
     public static string DescribeFlags(string args)
     {
+        var tokens = (args ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+
+        bool Has(char shortFlag, params string[] longFlags) => tokens.Any(t =>
+            (t.Length >= 2 && t[0] == '-' && t[1] == shortFlag) ||
+            longFlags.Any(l => t.Equals(l, StringComparison.Ordinal) || t.StartsWith(l + "=", StringComparison.Ordinal)));
+
         var tags = new List<string>();
-        if (args.Contains("-A") || args.Contains("--auto")) tags.Add("Auto-Chain");
-        if (args.Contains("-s") || args.Contains("--split")) tags.Add("Split");
-        if (args.Contains("-d") || args.Contains("--disorder")) tags.Add("Disorder");
-        if (args.Contains("-f") || args.Contains("--fake")) tags.Add("Fake");
-        if (args.Contains("-l")) tags.Add("TLS Blob");
-        if (args.Contains("-r") || args.Contains("--tlsrec")) tags.Add("TLSRec");
-        if (args.Contains("-o") || args.Contains("--oob") || args.Contains("-q") || args.Contains("--disoob")) tags.Add("OOB");
-        if (args.Contains("-M") || args.Contains("--mod-http")) tags.Add("HTTP Mix");
-        if (args.Contains("-a") || args.Contains("--udp-fake")) tags.Add("UDP Fake");
-        if (args.Contains("-m") || args.Contains("--tlsminor")) tags.Add("TLS Minor");
+        if (Has('A', "--auto")) tags.Add("Auto-Chain");
+        if (Has('s', "--split")) tags.Add("Split");
+        if (Has('d', "--disorder")) tags.Add("Disorder");
+        if (Has('f', "--fake")) tags.Add("Fake");
+        if (Has('l', "--fake-data")) tags.Add("TLS Blob");
+        if (Has('r', "--tlsrec")) tags.Add("TLSRec");
+        if (Has('o', "--oob") || Has('q', "--disoob")) tags.Add("OOB");
+        if (Has('M', "--mod-http")) tags.Add("HTTP Mix");
+        if (Has('a', "--udp-fake")) tags.Add("UDP Fake");
+        if (Has('m', "--tlsminor")) tags.Add("TLS Minor");
         return tags.Count > 0 ? string.Join(" • ", tags) : "Custom";
     }
 
